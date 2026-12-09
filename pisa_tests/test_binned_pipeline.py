@@ -24,7 +24,7 @@ from pisa.utils.log import Levels, logging, set_verbosity
 
 __all__ = ['TRUE_BINNING', 'RECO_BINNING', 'CHANNELS', 'test_binned_pipeline',
            'test_binned_pipeline_astro', 'test_astro_mixed_weights_refused',
-           'test_astro_adds_to_weights',
+           'test_astro_adds_to_weights', 'test_astro_composition',
            'test_binned_pipeline_atmospheric']
 
 __author__ = 'J. P. Yanez'
@@ -114,6 +114,9 @@ def make_test_config(response_file, astro=None):
             'params': ParamSet([
                 Param(name='astro_norm', value=astro['astro_norm'], **PARAM_DEFAULTS),
                 Param(name='astro_delta', value=astro['astro_delta'], **PARAM_DEFAULTS),
+                Param(name='astro_f_e', value=1. / 3., **PARAM_DEFAULTS),
+                Param(name='astro_f_tau', value=1. / 3., **PARAM_DEFAULTS),
+                Param(name='astro_nu_frac', value=0.5, **PARAM_DEFAULTS),
             ]),
         }
     cfg[('aeff', 'table')] = {
@@ -261,6 +264,9 @@ def test_astro_mixed_weights_refused(verbosity=Levels.WARN):
     params = ParamSet([
         Param(name='astro_norm', value=1.0, **PARAM_DEFAULTS),
         Param(name='astro_delta', value=0.0, **PARAM_DEFAULTS),
+        Param(name='astro_f_e', value=1. / 3., **PARAM_DEFAULTS),
+        Param(name='astro_f_tau', value=1. / 3., **PARAM_DEFAULTS),
+        Param(name='astro_nu_frac', value=0.5, **PARAM_DEFAULTS),
     ])
     astro = astrophysical(params=params, calc_mode=TRUE_BINNING, apply_mode=TRUE_BINNING)
     astro.data = grid.data
@@ -302,6 +308,9 @@ def test_astro_adds_to_weights(verbosity=Levels.WARN):
     params = ParamSet([
         Param(name='astro_norm', value=1.3, **PARAM_DEFAULTS),
         Param(name='astro_delta', value=0.2, **PARAM_DEFAULTS),
+        Param(name='astro_f_e', value=1. / 3., **PARAM_DEFAULTS),
+        Param(name='astro_f_tau', value=1. / 3., **PARAM_DEFAULTS),
+        Param(name='astro_nu_frac', value=0.5, **PARAM_DEFAULTS),
     ])
     astro = astrophysical(params=params, calc_mode=TRUE_BINNING, apply_mode=TRUE_BINNING)
     astro.data = grid.data
@@ -382,6 +391,9 @@ def make_atmospheric_config(response_file, channels, with_detector=True):
         'params': ParamSet([
             Param(name='astro_norm', value=1.0, **PARAM_DEFAULTS),
             Param(name='astro_delta', value=0.0, **PARAM_DEFAULTS),
+            Param(name='astro_f_e', value=1. / 3., **PARAM_DEFAULTS),
+            Param(name='astro_f_tau', value=1. / 3., **PARAM_DEFAULTS),
+            Param(name='astro_nu_frac', value=0.5, **PARAM_DEFAULTS),
         ]),
     }
     if with_detector:
@@ -399,6 +411,72 @@ def make_atmospheric_config(response_file, channels, with_detector=True):
             'params': nominal_response_systematics(),
         }
     return cfg
+
+
+def test_astro_composition(verbosity=Levels.WARN):
+    """flux.astrophysical splits the flux by flavour and nu/nubar fractions.
+
+    Checks each of the six neutrino types against the formula, that the
+    all-flavour nu+nubar flux does not depend on the fractions, and that a
+    composition outside the flavour triangle is refused.
+    """
+    # pylint: disable=import-outside-toplevel
+    from pisa.core.container import ContainerSet
+    from pisa.stages.data.binned_grid import binned_grid
+    from pisa.stages.flux.astrophysical import astrophysical
+    set_verbosity(verbosity)
+
+    all_types = ['nue_cc', 'nuebar_cc', 'numu_cc', 'numubar_cc',
+                 'nutau_cc', 'nutaubar_cc']
+    grid = binned_grid(output_names=all_types, calc_mode=TRUE_BINNING,
+                       apply_mode=TRUE_BINNING)
+    grid.data = ContainerSet('data')
+    grid.setup()
+    grid.apply()
+
+    # A muon-damped-like composition with more antineutrinos
+    f_e, f_tau, nu_frac = 0.2, 0.3, 0.4
+    params = ParamSet([
+        Param(name='astro_norm', value=1.0, **PARAM_DEFAULTS),
+        Param(name='astro_delta', value=0.0, **PARAM_DEFAULTS),
+        Param(name='astro_f_e', value=f_e, **PARAM_DEFAULTS),
+        Param(name='astro_f_tau', value=f_tau, **PARAM_DEFAULTS),
+        Param(name='astro_nu_frac', value=nu_frac, **PARAM_DEFAULTS),
+    ])
+    astro = astrophysical(params=params, calc_mode=TRUE_BINNING, apply_mode=TRUE_BINNING)
+    astro.data = grid.data
+    astro.setup()
+    astro.compute()
+    astro.apply()
+
+    e_centres = TRUE_BINNING['true_energy'].weighted_centers.m_as('GeV')
+    nominal_1d = 0.787e-14 * (e_centres / 1e5) ** -2.5   # per type, 1:1:1
+    nominal = np.repeat(nominal_1d[:, None], TRUE_BINNING.shape[1], axis=1).ravel()
+    flav_fracs = {'nue': f_e, 'numu': 1. - f_e - f_tau, 'nutau': f_tau}
+
+    total = np.zeros_like(nominal)
+    for container in astro.data:
+        flav_name = container.name.split('_')[0].replace('bar', '')
+        if 'bar' in container.name:
+            type_frac = 1. - nu_frac
+        else:
+            type_frac = nu_frac
+        expected = nominal * 3. * flav_fracs[flav_name] * 2. * type_frac
+        assert np.allclose(container['astro_flux'], expected, rtol=1e-6, atol=0), container.name
+        total = total + container['astro_flux']
+    # All-flavour nu+nubar flux: six times the per-type 1:1:1 value
+    assert np.allclose(total, 6. * nominal, rtol=1e-6, atol=0)
+
+    # f_e + f_tau > 1 leaves a negative muon fraction
+    astro.params.astro_f_e.value = 0.7 * ureg.dimensionless
+    astro.params.astro_f_tau.value = 0.5 * ureg.dimensionless
+    try:
+        astro.compute()
+    except ValueError as err:
+        assert 'outside [0, 1]' in str(err)
+    else:
+        raise AssertionError('negative muon fraction not refused')
+    logging.info('<< PASS : test_astro_composition >>')
 
 
 def test_binned_pipeline_atmospheric(verbosity=Levels.WARN):
@@ -487,4 +565,5 @@ if __name__ == '__main__':
     test_binned_pipeline_astro(verbosity=Levels.INFO)
     test_astro_mixed_weights_refused(verbosity=Levels.INFO)
     test_astro_adds_to_weights(verbosity=Levels.INFO)
+    test_astro_composition(verbosity=Levels.INFO)
     test_binned_pipeline_atmospheric(verbosity=Levels.INFO)

@@ -269,6 +269,9 @@ def test_pipeline_with_transfer_matrix(verbosity=Levels.WARN):
             'params': ParamSet([
                 Param(name='astro_norm', value=astro_norm, **PARAM_DEFAULTS),
                 Param(name='astro_delta', value=0., **PARAM_DEFAULTS),
+                Param(name='astro_f_e', value=1. / 3., **PARAM_DEFAULTS),
+                Param(name='astro_f_tau', value=1. / 3., **PARAM_DEFAULTS),
+                Param(name='astro_nu_frac', value=0.5, **PARAM_DEFAULTS),
             ]),
         }
         cfg[('absorption', 'transfer_matrix')] = {

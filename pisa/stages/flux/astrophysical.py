@@ -8,7 +8,7 @@ from pisa.core.param import Param, ParamSet
 from pisa.core.stage import Stage
 from pisa.utils.profiler import profile
 
-__all__ = ['astrophysical', 'spectral_index_scale', 'init_test']
+__all__ = ['astrophysical', 'composition_scale', 'spectral_index_scale', 'init_test']
 
 PIVOT = FTYPE(100.0e3)  # GeV
 
@@ -17,15 +17,21 @@ class astrophysical(Stage):  # pylint: disable=invalid-name
     """
     Stage to add a power-law astrophysical neutrino flux to the weights.
 
-    The flux of each neutrino type (flavour, neutrino or antineutrino) is
+    The flux of each neutrino type (flavour f, neutrino or antineutrino) is
 
         astro_norm * 0.787e-18 * (E / 100 TeV)**(-2.5 + astro_delta)
+            * 3 * f_f * 2 * (astro_nu_frac or 1 - astro_nu_frac)
         [GeV^-1 cm^-2 s^-1 sr^-1],
 
-    the same for every container, i.e. a 1:1:1 flavour ratio and equal
-    neutrino and antineutrino fluxes. The per-flavour neutrino+antineutrino
-    normalisation at 100 TeV is therefore 2 * 0.787e-18 = 1.574e-18
-    GeV^-1 cm^-2 s^-1 sr^-1 for astro_norm = 1. The flux is isotropic.
+    with flavour fractions at Earth f_e = astro_f_e, f_tau = astro_f_tau and
+    f_mu = 1 - f_e - f_tau. The factors 3 and 2 make the defaults (1/3, 1/3,
+    0.5) give 0.787e-18 per neutrino type, i.e. a 1:1:1 flavour ratio with
+    equal neutrino and antineutrino fluxes; the all-flavour nu+nubar flux,
+    6 * 0.787e-18 * astro_norm at 100 TeV, does not depend on the fractions.
+    For the defaults the per-flavour neutrino+antineutrino normalisation at
+    100 TeV is 2 * 0.787e-18 = 1.574e-18 GeV^-1 cm^-2 s^-1 sr^-1 for
+    astro_norm = 1. The neutrino fraction is the same for all flavours. The
+    flux is isotropic.
 
     Internally the flux is stored in GeV^-1 m^-2 s^-1 sr^-1 (0.787e-14 at
     100 TeV), the convention of the other PISA flux stages (e.g.
@@ -60,19 +66,29 @@ class astrophysical(Stage):  # pylint: disable=invalid-name
                 Shift of the spectral index; positive values harden the spectrum.
             astro_norm : quantity (dimensionless)
                 Scale of the normalisation relative to 0.787e-18.
+            astro_f_e : quantity (dimensionless)
+                Electron-flavour fraction at Earth (1/3 for 1:1:1).
+            astro_f_tau : quantity (dimensionless)
+                Tau-flavour fraction at Earth (1/3 for 1:1:1). The muon
+                fraction is 1 - astro_f_e - astro_f_tau; a ValueError is
+                raised if it is negative or a fraction is outside [0, 1].
+            astro_nu_frac : quantity (dimensionless)
+                Neutrino share of the nu+nubar flux of each flavour
+                (0.5 for equal fluxes).
 
     Notes
     -----
 
     Expected container keys are::
 
-        "true_energy", "initial_weights", "weights"
+        "true_energy", "initial_weights", "weights", "flav", "nubar"
 
     In binned pipelines (`data.binned_grid`) `initial_weights` is the bin
     volume in GeV sr, so the added term is the flux integrated over the bin
     (evaluated at the bin centre).
 
-    TODO: flavour ratio and neutrino/antineutrino fraction as parameters.
+    The containers need the aux data `flav` (0, 1, 2 for e, mu, tau) and
+    `nubar` (+1, -1), set by `data.binned_grid` and `data.simple_data_loader`.
     """
 
     def __init__(self, **std_kwargs):
@@ -84,12 +100,17 @@ class astrophysical(Stage):  # pylint: disable=invalid-name
         expected_params = (
             "astro_delta",
             "astro_norm",
+            "astro_f_e",
+            "astro_f_tau",
+            "astro_nu_frac",
         )
 
         expected_container_keys = (
             'true_energy',
             'initial_weights',
             'weights',
+            'flav',
+            'nubar',
         )
 
         super().__init__(
@@ -114,15 +135,22 @@ class astrophysical(Stage):  # pylint: disable=invalid-name
     @profile
     def compute_function(self):
         """
-        Apply the normalisation and the spectral-index shift
+        Apply the normalisation, the spectral-index shift, and the flavour
+        and neutrino/antineutrino fractions
         """
         delta = self.params.astro_delta.value.m_as("dimensionless")
         norm = self.params.astro_norm.value.m_as("dimensionless")
+        f_e = self.params.astro_f_e.value.m_as("dimensionless")
+        f_tau = self.params.astro_f_tau.value.m_as("dimensionless")
+        nu_frac = self.params.astro_nu_frac.value.m_as("dimensionless")
 
         for container in self.data:
+            composition = composition_scale(
+                container["flav"], container["nubar"], f_e, f_tau, nu_frac
+            )
             spec_scale = spectral_index_scale(container["true_energy"], delta)
             container["astro_flux"] = (
-                norm * container["astro_flux_nominal"] * spec_scale
+                norm * composition * container["astro_flux_nominal"] * spec_scale
             ).astype(FTYPE)
             container.mark_changed("astro_flux")
 
@@ -148,6 +176,50 @@ class astrophysical(Stage):  # pylint: disable=invalid-name
             else:
                 container["weights"] = container["weights"] + astro_term
             container.mark_changed("weights")
+
+
+def composition_scale(flav, nubar, f_e, f_tau, nu_frac):
+    """
+    Scale of the flux of one neutrino type relative to a 1:1:1 flavour ratio
+    with equal neutrino and antineutrino fluxes.
+
+    Parameters
+    ----------
+    flav : int
+        Flavour code: 0, 1, 2 for e, mu, tau.
+    nubar : int
+        +1 for neutrinos, -1 for antineutrinos.
+    f_e : float
+        Electron-flavour fraction at Earth.
+    f_tau : float
+        Tau-flavour fraction at Earth. The muon fraction is 1 - f_e - f_tau.
+    nu_frac : float
+        Neutrino share of the nu+nubar flux of each flavour.
+
+    Returns
+    -------
+    float
+        3 * f_flav * 2 * (nu_frac or 1 - nu_frac); 1 for (1/3, 1/3, 0.5).
+    """
+    f_mu = 1. - f_e - f_tau
+    fractions = {'e': f_e, 'mu': f_mu, 'tau': f_tau, 'nu': nu_frac}
+    for one_name, one_frac in fractions.items():
+        # A small tolerance for f_mu, which comes from a difference
+        if one_frac < -1e-12 or one_frac > 1. + 1e-12:
+            raise ValueError(
+                f'flux.astrophysical: fraction {one_name} = {one_frac} is '
+                f'outside [0, 1] (f_e = {f_e}, f_tau = {f_tau}, '
+                f'nu_frac = {nu_frac})'
+            )
+    flav_fracs = [f_e, f_mu, f_tau]
+    flav_frac = max(flav_fracs[int(flav)], 0.)
+
+    if nubar > 0:
+        type_frac = nu_frac
+    else:
+        type_frac = 1. - nu_frac
+
+    return 3. * flav_frac * 2. * type_frac
 
 
 def spectral_index_scale(true_energy, delta_index):
@@ -176,6 +248,9 @@ def init_test(**param_kwargs):
     param_set = ParamSet([
         Param(name="astro_norm", value=1.0, **param_kwargs),
         Param(name="astro_delta", value=0.0, **param_kwargs),
+        Param(name="astro_f_e", value=1./3., **param_kwargs),
+        Param(name="astro_f_tau", value=1./3., **param_kwargs),
+        Param(name="astro_nu_frac", value=0.5, **param_kwargs),
     ])
 
     return astrophysical(params=param_set)
