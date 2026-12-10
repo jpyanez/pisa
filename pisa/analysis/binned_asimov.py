@@ -85,8 +85,12 @@ class AsimovFitter():
     def __init__(self, pipeline, output_names=None):
         self.pipeline = pipeline
         self.output_names = output_names
+        # daemon_chi2 and daemon_params_len are written by the daemon_flux stage
+        # itself, so they are not part of the parameter state we reset
         self.nominal = {}
         for one_param in pipeline.params:
+            if one_param.name in ['daemon_chi2', 'daemon_params_len']:
+                continue
             self.nominal[one_param.name] = deepcopy(one_param.value)
         self.n_calls = 0
 
@@ -152,10 +156,24 @@ class AsimovFitter():
         return total
 
     def _prior_penalty(self, names):
-        """Sum of the chi2-like prior penalties (-2 ln prior) of `names`."""
+        """
+        Sum of the chi2-like prior penalties (-2 ln prior) of `names`.
+
+        The daemonflux parameters have no priors of their own: their
+        correlated penalty is the `daemon_chi2` value that the daemon_flux
+        stage computes from its covariance matrix. It is added once if any
+        daemonflux parameter is free. Call after the pipeline has been
+        evaluated at the current values.
+        """
         penalty = 0.
+        has_daemon = False
         for name in names:
+            if name.startswith('daemon_'):
+                has_daemon = True
+                continue
             penalty += self.pipeline.params[name].prior_penalty(metric='chi2')
+        if has_daemon:
+            penalty += self.pipeline.params['daemon_chi2'].value.m_as('dimensionless')
         return penalty
 
     # ------------------------------------------------------------------
